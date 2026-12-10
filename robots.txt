@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://nishantmajhi.github.io/MIWIM/sitemap.xml

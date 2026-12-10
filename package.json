@@ -1,0 +1,28 @@
+{
+  "name": "miwim",
+  "version": "1.0.0",
+  "description": "Convert in-text citations in a .docx into real, linked Word footnotes — entirely in the browser.",
+  "license": "SEE LICENSE IN LICENSE",
+  "private": true,
+  "main": "miwim.core.js",
+  "files": [
+    "index.html",
+    "miwim.core.js",
+    "miwim.docx.js",
+    "serve.js",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "bun test",
+    "test:watch": "bun test --watch",
+    "test:browser": "bun tests/browser/run.js",
+    "serve": "bun serve.js"
+  },
+  "devDependencies": {
+    "@xmldom/xmldom": "^0.9.0",
+    "jszip": "^3.10.1"
+  },
+  "keywords": ["docx", "ooxml", "citations", "footnotes", "references", "bibliography", "harvard", "apa"],
+  "packageManager": "bun@1.4.5",
+  "engines": { "bun": ">=1.4.0" }
+}
