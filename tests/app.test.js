@@ -123,9 +123,8 @@ test("index.html", async (t) => {
       assert.ok(m, "missing --" + name);
       return m[1];
     };
-    assert.ok(svg.includes(paletteOf("paper-raised")), "circle fill");
-    assert.ok(svg.includes(paletteOf("ink")), "ink stroke and numeral");
-    assert.ok(svg.includes(paletteOf("gold")), "gold underline");
+    assert.ok(svg.includes(paletteOf("gold")), "lime disc");
+    assert.ok(svg.includes(paletteOf("on-lime")), "dark numeral and underline");
   });
 
   await t.test("uses no browser storage APIs", () => {

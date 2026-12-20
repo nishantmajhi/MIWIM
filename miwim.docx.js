@@ -27,6 +27,9 @@
   var R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
   var REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships";
   var CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types";
+  var A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main";
+  var WP_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
+  var V_NS = "urn:schemas-microsoft-com:vml";
 
   var FOOTNOTES_REL_TYPE = R_NS + "/footnotes";
   var HYPERLINK_REL_TYPE = R_NS + "/hyperlink";
@@ -177,6 +180,87 @@
       });
     }
 
+    // -----------------------------------------------------------------
+    // Tables, for the preview
+    // -----------------------------------------------------------------
+    // listParagraphs flattens tables into their paragraphs, which is right
+    // for finding citations but loses the grid. These recover it, so the
+    // preview can draw a table as a table rather than as a column of loose
+    // lines. Only the outermost table counts: a table nested in a cell is
+    // shown as that cell's paragraphs.
+
+    /** The outermost table, row and cell a paragraph sits in, or null. */
+    function tableLocation(pEl) {
+      var tbl = null;
+      var tr = null;
+      var tc = null;
+      for (var n = pEl.parentNode; n && n.nodeType === 1; n = n.parentNode) {
+        if (n.localName === "tc") tc = n;
+        else if (n.localName === "tr") tr = n;
+        else if (n.localName === "tbl") tbl = n;
+      }
+      return tbl && tr && tc ? { tbl: tbl, tr: tr, tc: tc } : null;
+    }
+
+    function childrenNamed(el, localName) {
+      var out = [];
+      for (var i = 0; i < el.childNodes.length; i++) {
+        var n = el.childNodes[i];
+        if (n.nodeType === 1 && n.localName === localName) out.push(n);
+      }
+      return out;
+    }
+
+    /**
+     * A table's grid: rows of cells with their column span, row span and
+     * whether the row is a header. Cells continued by a vertical merge are
+     * dropped and point at the cell they continue, so a paragraph stored in
+     * one lands in the merged cell that is actually drawn. `nodes` maps each
+     * w:tc back to its cell; it is for analyzeDocx and is removed before the
+     * model is returned.
+     */
+    function buildTableModel(tbl) {
+      var look = firstChildNamed(firstChildNamed(tbl, "tblPr"), "tblLook");
+      var lookVal = look ? attr(look, W_NS, "w:val") : null;
+      var firstRowLook =
+        (look && attr(look, W_NS, "w:firstRow") === "1") ||
+        (lookVal ? (parseInt(lookVal, 16) & 0x0020) !== 0 : false);
+
+      var nodes = [];
+      var cells = [];
+      var open = {}; // grid column -> the cell a vMerge started there
+      var rows = childrenNamed(tbl, "tr").map(function (tr, r) {
+        var trPr = firstChildNamed(tr, "trPr");
+        var row = {
+          header: !!firstChildNamed(trPr, "tblHeader") || (r === 0 && firstRowLook),
+          cells: [],
+        };
+        var col = 0;
+        childrenNamed(tr, "tc").forEach(function (tc) {
+          var tcPr = firstChildNamed(tc, "tcPr");
+          var gridSpan = firstChildNamed(tcPr, "gridSpan");
+          var span = gridSpan ? parseInt(attr(gridSpan, W_NS, "w:val"), 10) || 1 : 1;
+          var vMerge = firstChildNamed(tcPr, "vMerge");
+          var mergeVal = vMerge ? attr(vMerge, W_NS, "w:val") || "continue" : null;
+
+          var cell = { colSpan: span, rowSpan: 1, paras: [] };
+          if (mergeVal === "continue" && open[col]) {
+            open[col].rowSpan++;
+            nodes.push(tc);
+            cells.push(open[col]);
+          } else {
+            open[col] = mergeVal === "restart" ? cell : null;
+            row.cells.push(cell);
+            nodes.push(tc);
+            cells.push(cell);
+          }
+          col += span;
+        });
+        return row;
+      });
+      return { rows: rows, nodes: nodes, cells: cells };
+    }
+
     /**
      * Ordered list of the runs that carry a paragraph's visible text, with the
      * character offsets each run occupies in that text.
@@ -187,15 +271,31 @@
      * all w:t descendants for reading, direct w:r children for writing) makes
      * the two disagree the moment a paragraph contains a hyperlink, and the
      * replacement then chops the sentence in the wrong place.
+     *
+     * Only the paragraph's own runs count. A text box (a floating caption,
+     * say) keeps whole paragraphs of its own inside a run of the paragraph
+     * that anchors it, twice over: once for current Word and once as a VML
+     * fallback. Reading those as part of the anchor showed the caption's
+     * citation four extra times and wrote four extra footnotes. The text
+     * box's paragraphs are listed, and converted, in their own right.
      */
+    function ownedBy(pEl) {
+      return function (node) {
+        return owningParagraph(node) === pEl;
+      };
+    }
+
     function collectRunEntries(pEl) {
       var out = [];
       var offset = 0;
+      var own = ownedBy(pEl);
       elements(pEl, W_NS, "r").forEach(function (r) {
         // Runs inside w:pPr/w:rPr describe formatting, not content; runs
         // inside w:del are tracked deletions and carry w:delText, not w:t.
         if (hasAncestor(r, "pPr") || hasAncestor(r, "del")) return;
+        if (!own(r)) return;
         var text = elements(r, W_NS, "t")
+          .filter(own)
           .map(function (t) {
             return t.textContent || "";
           })
@@ -223,12 +323,14 @@
     function collectFootnoteMarks(pEl) {
       var marks = [];
       var offset = 0;
+      var own = ownedBy(pEl);
       elements(pEl, W_NS, "r").forEach(function (r) {
         if (hasAncestor(r, "pPr") || hasAncestor(r, "del")) return;
-        elements(r, W_NS, "footnoteReference").forEach(function (fr) {
+        if (!own(r)) return;
+        elements(r, W_NS, "footnoteReference").filter(own).forEach(function (fr) {
           marks.push({ offset: offset, footnoteId: attr(fr, W_NS, "w:id") });
         });
-        elements(r, W_NS, "t").forEach(function (t) {
+        elements(r, W_NS, "t").filter(own).forEach(function (t) {
           offset += (t.textContent || "").length;
         });
       });
@@ -327,9 +429,80 @@
       return map;
     }
 
+    // -----------------------------------------------------------------
+    // Images, for the preview
+    // -----------------------------------------------------------------
+    // The preview is built from text, so a paragraph holding only a picture
+    // used to vanish from it (the download always kept it). These find each
+    // picture a paragraph shows and the package part its bytes live in, so
+    // the page can read the image out of the .docx and draw it.
+
+    /** A relationship target, as a path inside the package; null if external. */
+    function packagePath(target) {
+      if (!target || /^[a-z][a-z0-9+.-]*:/i.test(target)) return null;
+      var full = target.charAt(0) === "/" ? target.slice(1) : "word/" + target;
+      var out = [];
+      full.split("/").forEach(function (seg) {
+        if (seg === "..") out.pop();
+        else if (seg && seg !== ".") out.push(seg);
+      });
+      return out.join("/");
+    }
+
+    /** The paragraph an element belongs to directly (not via a text box). */
+    function owningParagraph(node) {
+      for (var n = node.parentNode; n && n.nodeType === 1; n = n.parentNode) {
+        if (n.localName === "p" && n.namespaceURI === W_NS) return n;
+      }
+      return null;
+    }
+
+    var EMU_PER_PX = 9525; // 914400 EMU per inch at 96 px per inch
+
+    /**
+     * Every picture shown in a paragraph: its package path, its size in
+     * CSS pixels as laid out in Word (null when unknown) and its alt text.
+     * Covers DrawingML pictures and the older VML ones; a drawing with no
+     * embedded bitmap, such as a chart or a shape, is left out.
+     */
+    function paragraphImages(pEl, relsMap) {
+      var out = [];
+      if (!relsMap) return out;
+      elements(pEl, W_NS, "drawing").forEach(function (d) {
+        if (owningParagraph(d) !== pEl || hasAncestor(d, "Fallback")) return;
+        var blip = elements(d, A_NS, "blip")[0];
+        var rid = blip ? attr(blip, R_NS, "r:embed") : null;
+        var path = rid ? packagePath(relsMap[rid]) : null;
+        if (!path) return;
+        var extent = elements(d, WP_NS, "extent")[0];
+        var docPr = elements(d, WP_NS, "docPr")[0];
+        var cx = extent ? parseInt(extent.getAttribute("cx"), 10) : NaN;
+        var cy = extent ? parseInt(extent.getAttribute("cy"), 10) : NaN;
+        out.push({
+          path: path,
+          width: cx > 0 ? Math.round(cx / EMU_PER_PX) : null,
+          height: cy > 0 ? Math.round(cy / EMU_PER_PX) : null,
+          alt: (docPr && (docPr.getAttribute("descr") || docPr.getAttribute("title"))) || "",
+        });
+      });
+      elements(pEl, V_NS, "imagedata").forEach(function (img) {
+        if (owningParagraph(img) !== pEl || hasAncestor(img, "Fallback")) return;
+        var rid = attr(img, R_NS, "r:id");
+        var path = rid ? packagePath(relsMap[rid]) : null;
+        if (!path) return;
+        var style = (img.parentNode && img.parentNode.getAttribute && img.parentNode.getAttribute("style")) || "";
+        var pt = function (name) {
+          var m = style.match(new RegExp("(?:^|;)\\s*" + name + "\\s*:\\s*([\\d.]+)pt"));
+          return m ? Math.round((parseFloat(m[1]) * 96) / 72) : null;
+        };
+        out.push({ path: path, width: pt("width"), height: pt("height"), alt: img.getAttribute("o:title") || "" });
+      });
+      return out;
+    }
+
     function getParagraphHyperlinkUrl(pEl, relsMap) {
       if (!relsMap) return null;
-      var links = elements(pEl, W_NS, "hyperlink");
+      var links = elements(pEl, W_NS, "hyperlink").filter(ownedBy(pEl));
       for (var i = 0; i < links.length; i++) {
         var rid = attr(links[i], R_NS, "r:id");
         if (rid && relsMap[rid] && /^https?:/i.test(relsMap[rid])) return relsMap[rid];
@@ -1031,6 +1204,8 @@
 
           var docTitle = "";
           var bodyParas = [];
+          var tables = [];
+          var tableNodes = [];
           var unmatched = [];
           var notes = [];
           var citationCount = 0;
@@ -1040,7 +1215,8 @@
             var marks = collectFootnoteMarks(ctx.paragraphs[i]).filter(function (m) {
               return existingById[m.footnoteId];
             });
-            if (!text.trim() && !marks.length) continue;
+            var images = paragraphImages(ctx.paragraphs[i], ctx.relsMap);
+            if (!text.trim() && !marks.length && !images.length) continue;
             if (!docTitle && text.trim()) {
               // The first non-empty paragraph is the document's title and is
               // rendered separately rather than as a body paragraph.
@@ -1092,11 +1268,28 @@
               }
             });
 
-            bodyParas.push({
+            var para = {
               id: "p" + i,
               heading: headingLevel(ctx.paragraphs[i]),
               parts: split.parts,
-            });
+            };
+            if (images.length) para.images = images;
+            if ((paragraphStyleId(ctx.paragraphs[i]) || "").toLowerCase() === "caption") para.caption = true;
+            var where = tableLocation(ctx.paragraphs[i]);
+            if (where) {
+              var t = tableNodes.indexOf(where.tbl);
+              if (t === -1) {
+                t = tableNodes.length;
+                tableNodes.push(where.tbl);
+                tables.push(buildTableModel(where.tbl));
+              }
+              var c = tables[t].nodes.indexOf(where.tc);
+              if (c !== -1) {
+                para.table = t;
+                tables[t].cells[c].paras.push(para.id);
+              }
+            }
+            bodyParas.push(para);
           }
 
           // Footnotes defined in the part but never referenced in the body —
@@ -1113,6 +1306,9 @@
           return {
             docTitle: docTitle || "Untitled document",
             bodyParas: bodyParas,
+            tables: tables.map(function (tbl) {
+              return { rows: tbl.rows };
+            }),
             refs: ctx.refs,
             hasRefsSection: ctx.hasRefsSection,
             unmatched: unmatched,

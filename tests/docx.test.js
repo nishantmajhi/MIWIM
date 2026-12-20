@@ -50,6 +50,129 @@ test("reading paragraphs out of a document", async (t) => {
     assert.match(r.out.paragraphs.join("\n"), /Growth was strong\{1\}\./);
   });
 
+  await t.test("reports a table's rows and cells for the preview", async () => {
+    // listParagraphs flattens tables, which is right for matching but lost
+    // the grid: the preview showed every cell as a loose paragraph. The
+    // analysis now carries the grid, with merged cells and the header row.
+    const cell = (paras, tcPr) =>
+      "<w:tc>" + (tcPr ? "<w:tcPr>" + tcPr + "</w:tcPr>" : "") + paras.join("") + "</w:tc>";
+    const grid =
+      "<w:tbl><w:tblPr><w:tblLook w:val='04A0' w:firstRow='1'/></w:tblPr>" +
+      "<w:tr>" + cell([p("Stakeholder")]) + cell([p("Need")]) + cell([p("Source")]) + "</w:tr>" +
+      "<w:tr>" + cell([p("Adopter")], "<w:vMerge w:val='restart'/>") +
+      cell([p("Find a pet")]) + cell([p("Survey (Smith 2020)")]) + "</w:tr>" +
+      "<w:tr>" + cell([p("")], "<w:vMerge/>") +
+      cell([p("Track an application")], "<w:gridSpan w:val='2'/>") + "</w:tr>" +
+      "</w:tbl>";
+    const buf = await buildDocx({
+      body: [
+        p("A Report", { style: "Title" }),
+        p("Before the table."),
+        grid,
+        p("References", { style: "Heading1" }),
+        p("Smith, J 2020, A Book, Press."),
+      ],
+    });
+    const a = await engine.analyzeDocx(buf);
+
+    assert.equal(a.tables.length, 1);
+    const rows = a.tables[0].rows;
+    assert.equal(rows.length, 3);
+    assert.equal(rows[0].header, true);
+    assert.equal(rows[1].header, false);
+    assert.deepEqual(rows.map((r) => r.cells.length), [3, 3, 1]);
+    assert.equal(rows[1].cells[0].rowSpan, 2, "vMerge restart spans down");
+    assert.equal(rows[2].cells[0].colSpan, 2, "gridSpan carried");
+
+    const byId = {};
+    a.bodyParas.forEach((para) => (byId[para.id] = para));
+    const text = (id) =>
+      byId[id].parts.map((part) => part.value || part.text || "").join("");
+    assert.deepEqual(rows[0].cells.map((c) => c.paras.map(text).join("")), ["Stakeholder", "Need", "Source"]);
+    // The space before a citation belongs to neither part, so the joined
+    // preview text reads "Survey(Smith 2020)".
+    assert.match(text(rows[1].cells[2].paras[0]), /^Survey ?\(Smith 2020\)$/);
+    assert.ok(byId[rows[1].cells[2].paras[0]].parts.some((part) => part.type === "cite"));
+
+    const outside = a.bodyParas.find((para) => text(para.id) === "Before the table.");
+    assert.equal(outside.table, undefined);
+    assert.ok(a.bodyParas.filter((para) => para.table === 0).length >= 7);
+  });
+
+  await t.test("reports the pictures a paragraph shows, for the preview", async () => {
+    // The preview is built from text, so a picture-only paragraph used to
+    // disappear from it. The analysis now carries each picture's package
+    // path, size in CSS pixels and alt text, and keeps the paragraph.
+    const drawing =
+      "<w:p><w:r><w:drawing>" +
+      "<wp:inline xmlns:wp='http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'>" +
+      "<wp:extent cx='2857500' cy='1905000'/><wp:docPr id='1' name='Picture 1' descr='Use case diagram'/>" +
+      "<a:graphic xmlns:a='http://schemas.openxmlformats.org/drawingml/2006/main'>" +
+      "<a:graphicData uri='http://schemas.openxmlformats.org/drawingml/2006/picture'>" +
+      "<pic:pic xmlns:pic='http://schemas.openxmlformats.org/drawingml/2006/picture'>" +
+      "<pic:blipFill><a:blip r:embed='rId9'/></pic:blipFill></pic:pic>" +
+      "</a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>";
+    const buf = await buildDocx({
+      rels: [{ id: "rId9", target: "media/image1.png" }],
+      body: [
+        p("A Report", { style: "Title" }),
+        p("Figure 1 shows the use cases (Smith 2020)."),
+        drawing,
+        p("Figure 1: Use case diagram"),
+        p("References", { style: "Heading1" }),
+        p("Smith, J 2020, A Book, Press."),
+      ],
+    });
+    const a = await engine.analyzeDocx(buf);
+    const withImages = a.bodyParas.filter((para) => para.images);
+    assert.equal(withImages.length, 1);
+    assert.deepEqual(withImages[0].images, [
+      { path: "word/media/image1.png", width: 300, height: 200, alt: "Use case diagram" },
+    ]);
+    assert.equal(a.bodyParas.length, 3, "the picture paragraph is kept between the two text ones");
+    assert.equal(a.citationCount, 1);
+  });
+
+  await t.test("converts a citation in a text-box caption exactly once", async () => {
+    // A floating caption lives in a text box: whole paragraphs inside a run
+    // of the anchoring paragraph, stored twice (current Word, plus a VML
+    // fallback). The anchor used to read both copies as its own text, so
+    // the citation was found five times and four extra footnotes written.
+    const caption = p("Figure 1: Intake by region (OAIC 2024)", { style: "Caption" });
+    const textBox =
+      "<w:p><w:r>" +
+      "<mc:AlternateContent xmlns:mc='http://schemas.openxmlformats.org/markup-compatibility/2006'>" +
+      "<mc:Choice Requires='wps'><w:drawing>" +
+      "<wp:anchor xmlns:wp='http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'>" +
+      "<wp:docPr id='2' name='Text Box 2'/>" +
+      "<a:graphic xmlns:a='http://schemas.openxmlformats.org/drawingml/2006/main'>" +
+      "<a:graphicData uri='http://schemas.microsoft.com/office/word/2010/wordprocessingShape'>" +
+      "<wps:wsp xmlns:wps='http://schemas.microsoft.com/office/word/2010/wordprocessingShape'>" +
+      "<wps:txbx><w:txbxContent>" + caption + "</w:txbxContent></wps:txbx>" +
+      "</wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice>" +
+      "<mc:Fallback><w:pict><v:shape xmlns:v='urn:schemas-microsoft-com:vml'><v:textbox>" +
+      "<w:txbxContent>" + caption + "</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback>" +
+      "</mc:AlternateContent></w:r></w:p>";
+    const buf = await buildDocx({
+      body: [
+        p("A Report", { style: "Title" }),
+        p("Intake rose (OAIC 2024)."),
+        textBox,
+        p("References", { style: "Heading1" }),
+        p("OAIC 2024, Notifiable data breaches, OAIC."),
+      ],
+    });
+
+    const a = await engine.analyzeDocx(buf);
+    assert.equal(a.citationCount, 2, "body citation + caption citation");
+    const captions = a.bodyParas.filter((para) => para.caption);
+    assert.equal(captions.length, 1);
+    assert.ok(captions[0].parts.some((part) => part.type === "cite" && part.n === 2));
+
+    const r = await convert(buf);
+    assert.equal(r.summary.footnotesCreated, 2);
+  });
+
   await t.test("stitches text back together across split runs", async () => {
     // Word splits runs at spell-check and revision boundaries, so a citation
     // routinely spans three or four of them. Matching has to see one string.

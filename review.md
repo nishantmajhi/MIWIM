@@ -31,6 +31,61 @@ except where a section says it has been superseded.
 
 ---
 
+## 2026-12-17: the interface redesign, and tables, pictures and text boxes
+
+Not committed: this copy of the folder has no `.git`. The tests were run with
+`node --test "tests/*.test.js"` after `npm install` (Bun is not installed on
+this machine; `package-lock.json` and `node_modules` are git-ignored).
+
+Before: 260 checks. After: 263, all passing. The 17 browser checks
+(`bun run test:browser`) were not run, for want of Bun; the page was instead
+exercised by hand in a browser at desktop and phone widths.
+
+### The redesign (`index.html` only)
+
+The two side-by-side panes are gone. The page is now one column through three
+moments: a landing page (headline, a one-line before/after example, a drop zone)
+that fits in a single screen; a converting state in which a translucent header
+shows the file name and a progress box sits exactly where the results will
+appear; and the review, where that box resolves into four counts and the
+document is shown once, with a Changes / Result / Original switch instead of a
+second pane. Hover tracing between citations and footnotes is unchanged.
+Download and Start over moved into the header; the floating save button is gone.
+
+Light theme, one accent: lime `#ccff00`, used as a fill and, on the landing
+headline only, as text with a dark outline. Interface type is Inter Tight, Inter
+and JetBrains Mono; the document is set in Aptos (Word's default) where it is
+installed. Every hover, press and focus change uses one 0.45s ease-out
+transition, switched off under `prefers-reduced-motion`. The favicon is now a
+lime disc with a dark `1`, and `tests/app.test.js` pins it to `--gold` and
+`--on-lime` instead of the old three colours.
+
+The state object and the `handleFile` / `reset` / `__mrg_debug` hooks the
+browser test drives were kept; the state gained `view` and `tables`.
+
+### Engine changes (`miwim.docx.js`)
+
+**Fixed: a citation in a text box was converted several times.** Word stores a
+text box inside a run of the paragraph that anchors it, twice (current Word, and
+a VML fallback). `collectRunEntries` and `collectFootnoteMarks` walked every
+descendant run, so the anchor read both copies as its own text: a caption
+holding one citation produced five markers in the preview and five footnotes in
+the download. Both now take only runs and text owned directly by the paragraph;
+the text box's paragraph is still listed, and converted, on its own. The VML
+fallback copy is left unconverted. New test: "converts a citation in a text-box
+caption exactly once".
+
+**Added, for the preview only:** `analyzeDocx` now returns `tables` (rows,
+cells, `colSpan`, `rowSpan` from `vMerge`, and a header flag from `tblHeader`
+or the table look's first-row bit), and each body paragraph may carry `table`,
+`images` (package path, size in CSS pixels, alt text; DrawingML and VML) and
+`caption` (Word's `Caption` style). A paragraph holding only a picture is no
+longer dropped from the preview. `buildConvertedDocx` is untouched apart from
+the shared run-reading fix above. New tests for the table model and for
+pictures.
+
+---
+
 ## 2026-11-28: the Bun import, two fixes, and the web pass
 
 On branch `cleanup/2026-11-28`, not pushed. The folder moved from

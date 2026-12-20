@@ -68,16 +68,26 @@ HOST=0.0.0.0 bun run serve
 PORT=8081 bun run serve      # if 8080 is taken
 ```
 
-Drop a `.docx` on the left pane. The right pane shows what the conversion will
-produce, with every citation and its reference highlighted together when you
-hover either one. When it looks right, click the save button in the corner to
-download `yourfile-footnotes.docx`.
+Drop a `.docx` on the page, or press **Choose file**. While it converts, the
+header shows the file's name and the progress box sits where the results will
+appear; when it finishes, the box turns into four counts: citations converted,
+footnotes in total, citations left unmatched, and references that need a link.
+Anything that needs your attention is listed underneath.
+
+Below that is the document itself, in one column, with a switch between three
+views: **Changes** (each citation struck through, its footnote number beside
+it), **Result** (the document as it will read) and **Original**. Hovering a
+citation highlights its footnote and every other place the same source is cited.
+A reference with no URL gets a box in the footnote list to paste one into.
+Headings, tables, pictures and figure captions are drawn as they appear in Word.
+When it looks right, press **Download .docx** in the header to save
+`yourfile-footnotes.docx`; **Start over** clears the page.
 
 **To work on it**, you need [Bun](https://bun.sh) 1.4 or newer:
 
 ```bash
 bun install           # @xmldom/xmldom and jszip, both dev-only
-bun run test          # 260 checks
+bun run test          # 263 checks
 bun run test:browser  # 17 more, in a real headless Chrome
 ```
 
@@ -109,7 +119,7 @@ line and unreadable when each is a long URL. The blank line is an empty
 `FootnoteText` paragraph — the same thing you get by pressing Enter at the end
 of a footnote.
 
-**The preview is the document.** Whatever the right pane numbers 4, Word will
+**The preview is the document.** Whatever the preview numbers 4, Word will
 number 4. That is not a nicety; it is the only way to check the output without
 opening Word, and the two halves are computed from the same functions over the
 same text for exactly that reason. `tests/agreement.test.js` exists because they
@@ -454,7 +464,27 @@ code, and skipped.
 
 **Paragraphs inside tables.** Plenty of report templates lay their body out in a
 single-cell table. Walking only the direct children of the body finds nothing at
-all in those documents.
+all in those documents. Matching reads a table as its paragraphs, but the
+analysis also reports each table's rows and cells, with merged cells and the
+header row, so the preview draws a real grid. A one-cell table is layout, not
+data, and is shown as ordinary text.
+
+**Text boxes.** A floating caption or call-out lives in a text box, which Word
+stores inside a run of the paragraph that anchors it — twice, once for current
+Word and once as a VML fallback for old versions. Reading those runs as part of
+the anchor found the box's citation once per copy, plus once more in the box's
+own paragraph, and wrote a footnote for each. A paragraph now reads only the
+runs that belong to it; the text box's paragraphs are read, and converted, in
+their own right. The fallback copy is left as it was.
+
+**Pictures.** The preview is built from text, so a paragraph holding only a
+picture used to disappear from it (the download always kept the picture). The
+analysis now reports each picture's part in the package, its size in Word and
+its alt text, and the page reads the image out of the `.docx` in the browser and
+draws it in place, on white as it would sit on a Word page. EMF, WMF and TIFF,
+which browsers cannot draw, get a labelled placeholder. Paragraphs in Word's
+`Caption` style are marked, so figure and table captions are set as captions —
+and their citations convert like any other.
 
 **Documents with no title line.** The first non-empty paragraph is rendered as
 the document's title rather than as body text — unless it carries a footnote or a
@@ -503,6 +533,13 @@ Worth knowing before you rely on it.
   it is not reported either.
 - **Endnotes are not produced.** Footnotes only. Endnotes a document already has
   are left alone but are not shown in the preview.
+- **The preview shows the document's structure, not its formatting.** Headings,
+  tables, pictures and captions are drawn; fonts, colours, cell shading, column
+  widths and page layout from Word are not. Charts and drawn shapes have no
+  image to show and are left out of the preview (they stay in the download), and
+  a picture Word wraps text around is shown as a block where it is anchored. The
+  document is set in Aptos, Word's default, where it is installed; elsewhere a
+  close system face stands in.
 - **Ibid., op. cit. and shortened forms** are not understood.
 - **Comma-separated citations in one bracket** are not split. `(Smith 2020;
   Jones 2021)` converts; `(Smith 2020, Jones 2021)` does not, because a comma
@@ -510,8 +547,8 @@ Worth knowing before you rely on it.
   reported rather than guessed at.
 - **Reference entries must be one paragraph each.** An entry broken across two
   paragraphs by a manual line break is read as two entries.
-- **The page needs the network once.** JSZip comes from cdnjs and the three
-  webfonts from Google Fonts. Your document goes nowhere — `tests/app.test.js`
+- **The page needs the network once.** JSZip comes from cdnjs and the
+  interface's webfonts from Google Fonts. Your document goes nowhere — `tests/app.test.js`
   asserts there is no `fetch`, no `XMLHttpRequest`, no `sendBeacon` and no form
   in the page — but those two `<head>` requests mean it will not work fully
   offline, and the conversion itself does not run at all without JSZip.
@@ -555,9 +592,11 @@ with `@xmldom/xmldom`, with no branching and no shims. It exposes two calls:
 
 ```js
 const analysis = await engine.analyzeDocx(arrayBuffer);
-// → { docTitle, bodyParas, refs, hasRefsSection, unmatched, citationCount,
-//     uncitedRefs, notes, existingFootnotes, orphanFootnotes,
+// → { docTitle, bodyParas, tables, refs, hasRefsSection, unmatched,
+//     citationCount, uncitedRefs, notes, existingFootnotes, orphanFootnotes,
 //     existingFootnoteCount, alreadyConverted }
+//   bodyParas[i]: { id, heading, parts, table?, images?, caption? }
+//   tables[i]:    { rows: [{ header, cells: [{ colSpan, rowSpan, paras }] }] }
 
 const { zip, summary } = await engine.buildConvertedDocx(arrayBuffer, analysis.refs);
 // → summary: { footnotesCreated, referencesConverted, referencesKept,
@@ -574,12 +613,17 @@ in practice, paste in a URL for one that had none — and have the conversion us
 it. Refs are matched by id, so a filtered or reordered list still lines up.
 
 **`index.html`** holds the interface and nothing else: state, rendering, drag and
-drop, the download. No parsing logic lives here. The favicon is the wordmark
-redrawn as a standalone SVG and inlined as a data URI — it cannot reuse the
-topbar's inline logo, which colours itself from the page's CSS variables and sets
-the numeral in Fraunces, because a favicon renders with no stylesheet and no
-webfont. A test pins its palette to those same variables so the two cannot
-quietly drift apart.
+drop, the download. No parsing logic lives here; the one thing it reads from the
+package itself is the picture files, which it pulls out with JSZip and shows
+through object URLs released on Start over. The design is a light theme with a
+single accent, lime (`#ccff00`), used as a fill — the Download button, footnote
+markers, the active view, hover highlights — and as text only in the landing
+headline, where a dark outline keeps it legible. All colours, the motion timing
+and the type scale are CSS variables at the top of the stylesheet. The favicon
+is a lime disc with a dark `1`, drawn as a standalone SVG and inlined as a data
+URI with literal colours, because a favicon renders with no stylesheet; a test
+pins those colours to the page's `--gold` and `--on-lime` variables so the two
+cannot quietly drift apart.
 
 **Three ordering rules** hold the conversion together, and all three are
 load-bearing:
@@ -600,14 +644,14 @@ with one citation per paragraph and falls apart on a real one.
 ## Tests
 
 ```bash
-bun run test          # 260 checks across ten files
+bun run test          # 263 checks across ten files
 bun run test:watch
 bun run test:browser  # 17 checks in a real headless Chrome
 ```
 
 `bun test`, running suites written against the `node:test` API — no framework,
 no config, no dependency beyond the two that let the OOXML layer run headlessly.
-Bun reports each top-level `test()` as one result (35 of them); the 260 checks
+Bun reports each top-level `test()` as one result (35 of them); the 263 checks
 are the `t.test` subtests inside, and a failing one fails its parent with the
 assertion and line number. The same files also run unchanged under
 `node --test "tests/*.test.js"`.
@@ -620,7 +664,7 @@ seconds on Windows, where a refused connection is retried before it is reported.
 | File | Covers |
 |---|---|
 | `tests/core.test.js` | year detection, author keys, URL extraction, citation matching, the brackets that are not citations |
-| `tests/docx.test.js` | reading paragraphs from real packages, run splitting, hyperlinks, TOC handling, footnote generation, package integrity |
+| `tests/docx.test.js` | reading paragraphs from real packages, run splitting, hyperlinks, TOC handling, tables, pictures and text-box captions in the preview, footnote generation, package integrity |
 | `tests/footnotes.test.js` | documents that already have footnotes, joint numbering, spacing, repeat conversions |
 | `tests/locators.test.js` | pinpoints, and the invariant that a converted bracket adds up |
 | `tests/narrative.test.js` | authors recovered from outside the bracket |
